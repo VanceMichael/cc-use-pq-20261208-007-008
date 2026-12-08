@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { deflateRawSync, inflateRawSync } from 'node:zlib';
-import { assertManifest, Entry, Footprint, ISSUERS, KINDS, LIMITS, Manifest, WireError } from '../model';
+import { assertManifest, Entry, Footprint, ISSUERS, KINDS, Kind, LIMITS, Manifest, WireError } from '../model';
 import { crc32, Cursor, Writer } from './cursor';
 import { decodePayload, encodePayload } from './payload';
 
@@ -23,12 +23,29 @@ export interface LocatedEntry {
   frame: number;
   offset: number;
   wireBytes: number;
+  checksum: number;
+}
+
+export interface FrameCheck {
+  frame: number;
+  offset: number;
+  key?: number;
+  kind?: Kind;
+  kindByte: number;
+  flags: number;
+  stored: number;
+  expanded: number;
+  checksum: number;
+  crcOk: boolean;
+  accepted: boolean;
+  issueCode?: string;
 }
 
 export interface Scan {
   manifest: Manifest;
   digest: string;
   entries: LocatedEntry[];
+  frameChecks: FrameCheck[];
   issues: Issue[];
   footprint: Footprint;
 }
@@ -139,6 +156,7 @@ export function scanArchive(bytes: Buffer): Scan {
     manifest,
     digest: archiveDigest(bytes),
     entries: [],
+    frameChecks: [],
     issues: [],
     footprint: { bytes: bytes.length, expandedBytes: 0, acceptedBytes: 0, frames: 0 },
   };
@@ -148,23 +166,31 @@ export function scanArchive(bytes: Buffer): Scan {
       result.issues.push({ frame: index, offset, code: 'frame-header', message: '记录头未完整到达', terminal: true });
       break;
     }
-    const kind = KINDS[input.u8()];
+    const kindByte = input.u8();
     const flags = input.u8();
     const key = input.u32();
     const stored = input.u32();
     const expanded = input.u32();
     const checksum = input.u32();
+    const kind = KINDS[kindByte];
     if (stored > input.remaining) {
+      result.frameChecks.push({
+        frame: index, offset, key, kind: kind ?? undefined, kindByte, flags,
+        stored, expanded, checksum, crcOk: false, accepted: false, issueCode: 'frame-truncated',
+      });
       result.issues.push({ frame: index, offset, key, code: 'frame-truncated', message: '记录体未完整到达', terminal: true });
       break;
     }
     const payload = input.take(stored);
     result.footprint.frames += 1;
+    const crcOk = crc32(payload) === checksum;
+    let accepted = false;
+    let issueCode: string | undefined;
     try {
       if (!kind || stored > LIMITS.storedFrameBytes) {
         throw new WireError('frame-format', '记录类型或记录体积不受支持');
       }
-      if (crc32(payload) !== checksum) {
+      if (!crcOk) {
         throw new WireError('checksum', '记录校验失败');
       }
       if (expanded > LIMITS.expandedFrameBytes || result.footprint.expandedBytes + expanded > LIMITS.expansionPerArchive) {
@@ -173,17 +199,23 @@ export function scanArchive(bytes: Buffer): Scan {
       result.footprint.expandedBytes += expanded;
       const item = decodePayload(kind, key, rawPayload(payload, flags, expanded));
       const wireBytes = FRAME_HEADER_BYTES + stored;
-      result.entries.push({ item, frame: index, offset, wireBytes });
+      result.entries.push({ item, frame: index, offset, wireBytes, checksum });
       result.footprint.acceptedBytes += wireBytes;
+      accepted = true;
     } catch (error) {
       if (!(error instanceof Error)) throw error;
+      issueCode = error instanceof WireError ? error.code : 'value';
       result.issues.push({
         frame: index, offset, key,
-        code: error instanceof WireError ? error.code : 'value',
+        code: issueCode,
         message: error.message,
         terminal: false,
       });
     }
+    result.frameChecks.push({
+      frame: index, offset, key, kind: kind ?? undefined, kindByte, flags,
+      stored, expanded, checksum, crcOk, accepted, issueCode,
+    });
   }
   if (!result.issues.some(issue => issue.terminal) && input.remaining > 0) {
     result.issues.push({

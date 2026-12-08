@@ -6,6 +6,8 @@ export interface SourcedEntry {
   issuer: Issuer;
   digest: string;
   cycle: number;
+  /** 交付该记录的交接编号（回执编号），回收后仍可据此回查校验依据。 */
+  handoverNo?: number;
 }
 
 export interface Cycle {

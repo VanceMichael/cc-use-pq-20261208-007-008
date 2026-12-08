@@ -7,7 +7,15 @@ export interface Briefing {
   district: string;
   cycle: number;
   counts: Record<Entry['value']['kind'], number>;
-  routes: Array<{ key: number; gate: string; peak: number; advisory: number | null; digest: string }>;
+  routes: Array<{
+    key: number;
+    gate: string;
+    peak: number;
+    advisory: number | null;
+    digest: string;
+    handoverNo?: number;
+    advisoryHandoverNo?: number | null;
+  }>;
 }
 
 function validateLookup(district: string, minute?: number): void {
@@ -41,6 +49,8 @@ export function briefing(journal: Journal, district: string, minute?: number): B
       peak: icePeak(track, tile),
       advisory: limiting?.entry.key ?? null,
       digest: item.digest,
+      handoverNo: item.handoverNo,
+      advisoryHandoverNo: limiting?.entry.value.kind === 'advisory' ? (limiting.handoverNo ?? null) : null,
     });
   }
   return { district, cycle: cycle.cycle, counts, routes };

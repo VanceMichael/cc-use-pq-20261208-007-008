@@ -1,8 +1,16 @@
 import { createServer, IncomingMessage, Server, ServerResponse } from 'node:http';
+import { statSync } from 'node:fs';
 import { InputError, integerIn, isIssuer, LIMITS, validDistrict, WireError } from './model';
-import { Journal } from './desk/journal';
+import { Journal, ONLINE_LIMIT_BYTES } from './desk/journal';
 import { briefing, exportCycle } from './desk/release';
 import { receive } from './desk/import';
+import {
+  getHandover,
+  parseReclaimOptions,
+  readHandoverBytes,
+  reclaim,
+  previewReclaim,
+} from './desk/reclaim';
 import { scanArchive } from './wire/archive';
 
 export interface DeskHTTPOptions {
@@ -89,31 +97,147 @@ async function readBody(req: IncomingMessage): Promise<Buffer> {
   return Buffer.concat(parts, size);
 }
 
-function receipts(url: URL, journal: Journal): Reply {
-  parameters(url, new Set(['district', 'digest', 'state', 'offset', 'limit']));
+function receipts(url: URL, journal: Journal, defaultLocation: 'online' | 'archived' | 'all' = 'online'): Reply {
+  parameters(url, new Set(['district', 'digest', 'state', 'offset', 'limit', 'no', 'handoverNo', 'location', 'category']));
   const district = url.searchParams.get('district');
   const digest = url.searchParams.get('digest');
   const state = url.searchParams.get('state');
+  const noText = url.searchParams.get('no') ?? url.searchParams.get('handoverNo');
   if ((district !== null && !validDistrict(district)) || (digest !== null && !/^[0-9a-f]{64}$/u.test(digest))) {
     throw new HTTPError(400, '区段或归档指纹无效');
   }
   if (state !== null && state !== 'committed' && state !== 'blocked') {
     throw new HTTPError(400, '回执状态无效');
   }
+  let handoverNo: number | undefined;
+  if (noText !== null) {
+    if (!/^[1-9][0-9]{0,9}$/u.test(noText)) throw new HTTPError(400, '交接编号应为正整数');
+    handoverNo = Number(noText);
+  }
   const { offset, limit } = paging(url);
   const snapshot = journal.view();
-  const matching = snapshot.receipts.filter(receipt => (district === null || receipt.district === district)
-    && (digest === null || receipt.digest === digest) && (state === null || receipt.state === state)).reverse();
+  const cold = journal.viewCold();
+  // 默认只列在线回执；按交接编号精确回查时跨在线与冷档案，除非显式指定 location。
+  const locationParam = url.searchParams.get('location');
+  const location = locationParam ?? (handoverNo !== undefined ? 'all' : defaultLocation);
+  if (location !== 'online' && location !== 'archived' && location !== 'all') {
+    throw new HTTPError(400, '回执位置应为 online、archived 或 all');
+  }
+
+  // 指纹精确回查时跨在线/冷档案：回收后的回执仍可按指纹找到保全记录。
+  if (digest !== null && location === 'online') {
+    const found = journal.findDigest(digest);
+    const matchesFilters = found
+      && (district === null || found.receipt.district === district)
+      && (state === null || found.receipt.state === state);
+    if (found && matchesFilters) {
+      const item = found.location === 'archived'
+        ? { ...found.receipt, location: 'archived', category: found.category, status: found.status, archivedAt: found.archivedAt }
+        : found.receipt;
+      return {
+        status: 200,
+        body: { sequence: snapshot.sequence, total: 1, nextOffset: null, items: [item] },
+      };
+    }
+  }
+
+  type Listed = Record<string, unknown> & { no: number };
+  let matching: Listed[];
+  if (location === 'archived') {
+    matching = cold.handovers.map(item => ({
+      ...item.receipt,
+      location: 'archived' as const,
+      category: item.category,
+      status: item.status,
+      reason: item.reason,
+      archivedAt: item.movedAt,
+    }));
+  } else if (location === 'all') {
+    const online = snapshot.receipts.map(receipt => ({ ...receipt, location: 'online' as const }));
+    const archived = cold.handovers.map(item => ({
+      ...item.receipt,
+      location: 'archived' as const,
+      category: item.category,
+      status: item.status,
+      archivedAt: item.movedAt,
+    }));
+    matching = [...online, ...archived].sort((a, b) => b.no - a.no);
+  } else {
+    matching = snapshot.receipts.map(receipt => ({ ...receipt, location: 'online' as const })).reverse();
+  }
+  matching = matching.filter(receipt => (district === null || receipt.district === district)
+    && (digest === null || receipt.digest === digest)
+    && (state === null || receipt.state === state)
+    && (handoverNo === undefined || receipt.no === handoverNo));
+  if (location === 'archived') matching.sort((a, b) => b.no - a.no);
   const page = matching.slice(offset, offset + limit);
   return {
     status: 200,
     body: {
       sequence: snapshot.sequence,
+      handoverSeq: snapshot.handoverSeq,
+      archivedTotal: cold.handovers.length,
       total: matching.length,
       nextOffset: offset + page.length < matching.length ? offset + page.length : null,
       items: page,
     },
   };
+}
+
+function routeHandover(url: URL, journal: Journal, noText: string, archive: boolean): Reply {
+  if (!/^[1-9][0-9]{0,9}$/u.test(noText)) throw new HTTPError(400, '交接编号应为正整数');
+  const no = Number(noText);
+  const record = getHandover(journal, no);
+  if (!record) throw new HTTPError(404, '没有此交接编号的回执');
+  if (archive) {
+    const bytes = readHandoverBytes(journal, no);
+    return {
+      status: 200,
+      bytes,
+      disposition: 'attachment; filename="handover-' + no + '-' + record.receipt.digest.slice(0, 8) + '.iced"',
+    };
+  }
+  return { status: 200, body: record };
+}
+
+async function readJsonBody(req: IncomingMessage): Promise<unknown> {
+  const parts: Buffer[] = [];
+  let size = 0;
+  for await (const part of req.iterator({ destroyOnReturn: false })) {
+    if (!Buffer.isBuffer(part)) throw new HTTPError(400, '回收请求需要 JSON 正文');
+    size += part.length;
+    if (size > 256 * 1024) throw new HTTPError(413, '回收参数过大');
+    parts.push(part);
+  }
+  if (!parts.length) return {};
+  try {
+    return JSON.parse(Buffer.concat(parts, size).toString('utf8'));
+  } catch {
+    throw new HTTPError(400, '回收请求正文不是有效 JSON');
+  }
+}
+
+function reclaimOptionsFromUrl(url: URL): ReturnType<typeof parseReclaimOptions> {
+  return parseReclaimOptions({
+    dryRun: url.searchParams.get('dryRun') === '1' || url.searchParams.get('dryRun') === 'true',
+    before: url.searchParams.get('before') ?? undefined,
+    minAgeHours: url.searchParams.get('hours') ? Number(url.searchParams.get('hours')) : undefined,
+    categories: url.searchParams.get('categories')?.split(',').filter(Boolean),
+    numbers: url.searchParams.get('numbers')?.split(',').filter(Boolean).map(Number),
+    includeProtected: url.searchParams.get('includeProtected') === '1' || url.searchParams.get('includeProtected') === 'true',
+  });
+}
+
+async function routeReclaim(req: IncomingMessage, url: URL, journal: Journal): Promise<Reply> {
+  if (req.method === 'GET') {
+    return { status: 200, body: previewReclaim(journal, reclaimOptionsFromUrl(url)) };
+  }
+  requireMethod(req, 'POST');
+  const body = await readJsonBody(req);
+  const options = parseReclaimOptions(body);
+  if (options.dryRun) return { status: 200, body: previewReclaim(journal, options) };
+  const report = reclaim(journal, options);
+  return { status: 200, body: report };
 }
 
 function routeBrief(url: URL, journal: Journal, district: string): Reply {
@@ -140,9 +264,34 @@ function views(req: IncomingMessage, url: URL, journal: Journal): Reply {
   requireMethod(req, 'GET');
   if (url.pathname === '/' || url.pathname === '/health') {
     parameters(url, new Set());
-    return { status: 200, body: { service: '海冰交接台', status: 'running' } };
+    let onlineBytes = 0;
+    try {
+      onlineBytes = statSync(journal.path).size;
+    } catch {
+      onlineBytes = 0;
+    }
+    const snapshot = journal.view();
+    return {
+      status: 200,
+      body: {
+        service: '海冰交接台',
+        status: 'running',
+        onlineBytes,
+        onlineLimitBytes: ONLINE_LIMIT_BYTES,
+        receipts: snapshot.receipts.length,
+        handoverSeq: snapshot.handoverSeq,
+        archivedHandovers: journal.viewCold().handovers.length,
+      },
+    };
   }
   if (url.pathname === '/receipts') return receipts(url, journal);
+  if (url.pathname === '/handovers') return receipts(url, journal, 'all');
+  const handover = /^\/handovers\/([1-9][0-9]{0,9})(\/archive)?$/u.exec(url.pathname);
+  if (handover) return routeHandover(url, journal, handover[1], handover[2] === '/archive');
+  const provenancePath = /^\/provenance\/([1-9][0-9]{0,9})$/u.exec(url.pathname);
+  if (provenancePath) return routeHandover(url, journal, provenancePath[1], false);
+  const receiptByNo = /^\/receipts\/([1-9][0-9]{0,9})$/u.exec(url.pathname);
+  if (receiptByNo) return routeHandover(url, journal, receiptByNo[1], false);
   const path = /^\/districts\/([A-Z][A-Z0-9-]{1,23})\/(brief|archive)$/u.exec(url.pathname);
   if (path?.[2] === 'brief') return routeBrief(url, journal, path[1]);
   if (path?.[2] === 'archive') return routeExport(url, journal, path[1]);
@@ -169,6 +318,9 @@ async function upload(req: IncomingMessage, url: URL, journal: Journal): Promise
     };
   }
   const outcome = receive(journal, bytes);
+  if (outcome.state === 'space') {
+    return { status: 507, body: outcome };
+  }
   const invalid = outcome.state === 'invalid' || outcome.state === 'blocked';
   return {
     status: invalid ? 422 : outcome.state === 'duplicate' ? 200 : 201,
@@ -207,6 +359,9 @@ export function createDeskServer(options: DeskHTTPOptions): Server {
   let uploads = 0;
   async function handle(request: IncomingMessage): Promise<Reply> {
     const url = new URL(request.url ?? '/', 'http://localhost');
+    if (url.pathname === '/reclaim' || url.pathname === '/compact') {
+      return routeReclaim(request, url, journal);
+    }
     if (url.pathname !== '/archive' && url.pathname !== '/inspect') return views(request, url, journal);
     validateEncoding(request);
     if (uploads >= maximum) {
